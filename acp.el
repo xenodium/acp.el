@@ -896,6 +896,27 @@ See https://agentclientprotocol.com/rfds/session-delete."
   `((:method . "session/delete")
     (:params . ((sessionId . ,session-id)))))
 
+(cl-defun acp-make-session-set-title-request (&key session-id title)
+  "Instantiate a \"session/set_title\" request.
+
+SESSION-ID is the ID of the session to rename.
+TITLE is the new title for the session.
+
+The response carries the title the agent stored, which may be a
+normalized form of TITLE.  Only available if the agent advertises the
+`sessionCapabilities.title' capability.
+
+Note: This is an unstable ACP feature.
+
+See https://agentclientprotocol.com/rfds/session-set-title."
+  (unless session-id
+    (error ":session-id is required"))
+  (unless title
+    (error ":title is required"))
+  `((:method . "session/set_title")
+    (:params . ((sessionId . ,session-id)
+                (title . ,title)))))
+
 (cl-defun acp-make-session-request-permission-response (&key request-id option-id cancelled)
   "Instantiate a \"session/request_permission\" response.
 
