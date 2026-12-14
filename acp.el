@@ -277,10 +277,17 @@ the error is logged."
                                    :client client
                                    :line pending-stderr)
                                   (setq pending-stderr ""))
-                                (when (buffer-live-p stderr-buffer)
-                                  (kill-buffer stderr-buffer))
-                                (when (memq (process-status process) '(exit signal))
-                                  (acp--fail-pending-requests :client client :event event))))))
+                                (let ((stderr (when (buffer-live-p stderr-buffer)
+                                                (with-current-buffer stderr-buffer
+                                                  (string-trim-right
+                                                   (buffer-substring-no-properties
+                                                    (point-min) (point-max)))))))
+                                  (when (buffer-live-p stderr-buffer)
+                                    (kill-buffer stderr-buffer))
+                                  (when (memq (process-status process) '(exit signal))
+                                    (acp--fail-pending-requests :client client
+                                                                :event event
+                                                                :stderr stderr)))))))
       (map-put! client :process process))))
 
 (defvar acp--shutdown-grace-period 5
@@ -315,19 +322,28 @@ agent over the wire.  Code -32603 is JSON-RPC's \"Internal error\"."
            (acp--log client "RESPONSE HANDLER ERROR"
                      "Failed with error: %S" err)))))))
 
-(cl-defun acp--fail-pending-requests (&key client event)
+(cl-defun acp--fail-pending-requests (&key client event stderr)
   "Invoke `:on-failure' for any pending requests on CLIENT.
 
 EVENT is the sentinel event string describing why the process ended.
+STDERR, when non-empty, is the agent's stderr, appended so the failure
+carries whatever the agent said before it died.
+
 Each pending callback receives a synthetic JSON-RPC error matching the
 shape used by `acp--route-incoming-message' for response failures."
   (let* ((pending (map-elt client :pending-requests))
          (trimmed (string-trim event))
          (error-message "Agent process ended before completing request")
          (error-data (acp--make-internal-error
-                      (if (string-empty-p trimmed)
-                          error-message
-                        (format "%s: %s" error-message trimmed)))))
+                      (string-join
+                       (delq nil
+                             (list (if (string-empty-p trimmed)
+                                       error-message
+                                     (format "%s: %s" error-message trimmed))
+                                   (and stderr
+                                        (not (string-empty-p stderr))
+                                        stderr)))
+                       "\n"))))
     (map-put! client :pending-requests nil)
     (dolist (entry pending)
       (when-let* ((incoming-response (cdr entry))
