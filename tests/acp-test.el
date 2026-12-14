@@ -85,6 +85,44 @@ When EXIT is non-nil, run the process sentinel after inserting CHUNKS."
   (should (equal (acp-test--stderr-messages '("done\n" "no newline") t)
                  '("done\n" "no newline"))))
 
+(defun acp-test--fail-message (stderr)
+  "Return the failure message pending requests get when STDERR is written."
+  (let ((client (acp-make-client :command "cat"))
+        (acp-logging-enabled nil)
+        stderr-buffer sentinel failure)
+    (map-put! client :pending-requests
+              (list (cons 1 (list :on-failure (lambda (error-data _message)
+                                                (setq failure (map-elt error-data 'message)))))))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'make-process)
+                     (lambda (&rest args)
+                       (setq stderr-buffer (plist-get args :stderr))
+                       (setq sentinel (plist-get args :sentinel))
+                       nil)))
+            (acp--start-client :client client))
+          (with-current-buffer stderr-buffer
+            (insert stderr))
+          (cl-letf (((symbol-function 'process-status)
+                     (lambda (_process) 'exit)))
+            (funcall sentinel nil "exited abnormally with code 1\n"))
+          failure)
+      (when (buffer-live-p stderr-buffer)
+        (kill-buffer stderr-buffer)))))
+
+(ert-deftest acp-test-failure-message-includes-stderr ()
+  "Append the agent's stderr to the message pending requests fail with."
+  (should (equal (acp-test--fail-message "Error: no API key\n")
+                 (concat "Agent process ended before completing request: "
+                         "exited abnormally with code 1\n"
+                         "Error: no API key"))))
+
+(ert-deftest acp-test-failure-message-omits-empty-stderr ()
+  "Report only the exit event when the agent wrote no stderr."
+  (should (equal (acp-test--fail-message "")
+                 (concat "Agent process ended before completing request: "
+                         "exited abnormally with code 1"))))
+
 (ert-deftest acp-test-stderr-survives-erroring-handler ()
   "Keep routing stderr lines after an error handler signals."
   (let ((client (acp-make-client :command "cat"))
