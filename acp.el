@@ -70,6 +70,22 @@ callback."
                  (const :tag "No limit" nil))
   :group 'acp)
 
+(defcustom acp-handshake-timeout 30
+  "Seconds to wait for the agent to answer a handshake request.
+
+Handshake requests are those in `acp--handshake-methods'.  When one has
+no explicit :timeout and the agent has not answered in time, the request
+fails instead of waiting forever.  Nil waits forever."
+  :type '(choice (number :tag "Seconds")
+                 (const :tag "No limit" nil))
+  :group 'acp)
+
+(defconst acp--handshake-methods '("initialize" "session/new")
+  "Methods that `acp-handshake-timeout' applies to.
+
+An agent answers these in seconds.  Prompts are left out because a turn
+can run for many minutes.")
+
 (defvar acp-instance-count 0)
 
 (cl-defun acp-make-client (&key context-buffer command command-params environment-variables
@@ -315,6 +331,26 @@ agent over the wire.  Code -32603 is JSON-RPC's \"Internal error\"."
            (acp--log client "RESPONSE HANDLER ERROR"
                      "Failed with error: %S" err)))))))
 
+(cl-defun acp--time-out-request (&key client id method timeout)
+  "Fail CLIENT's request ID for METHOD if it is still pending after TIMEOUT.
+
+A request that was already answered, or failed when the agent exited,
+is no longer pending, so this does nothing for it."
+  (when-let* ((incoming-response (funcall (map-elt client :request-resolver)
+                                          :client client :id id)))
+    (map-put! client :pending-requests
+              (map-delete (map-elt client :pending-requests) id))
+    (let ((error-data (acp--make-internal-error
+                       (format "Agent did not answer \"%s\" within %s seconds"
+                               method timeout))))
+      (acp--log client "REQUEST TIMEOUT" "%s" (map-elt error-data 'message))
+      (when (map-elt incoming-response :on-failure)
+        (acp--call-request-failure
+         :client client
+         :incoming-response incoming-response
+         :error-data error-data
+         :message (acp--make-message :object `((id . ,id) (error . ,error-data))))))))
+
 (cl-defun acp--fail-pending-requests (&key client event)
   "Invoke `:on-failure' for any pending requests on CLIENT.
 
@@ -454,27 +490,36 @@ never started) is still fully released.  Safe to call repeatedly."
   (when-let* ((buffer (get-buffer (acp--traffic-buffer-name client))))
     (kill-buffer buffer)))
 
-(cl-defun acp-send-request (&key client request buffer on-success on-failure sync)
+(cl-defun acp-send-request (&key client request buffer on-success on-failure sync timeout)
   "Send REQUEST from CLIENT.
 
 ON-SUCCESS is of the form (lambda (response)).
 ON-FAILURE is of the form (lambda (error)).
 
 When non-nil SYNC, send request synchronously.
-When BUFFER is provided, callbacks executed within buffer context."
+When BUFFER is provided, callbacks executed within buffer context.
+When TIMEOUT is a number of seconds and the agent has not answered by
+then, the request fails with an internal error, as if the agent had
+replied with one.  Use it for requests with a bounded answer time, such
+as \"initialize\", not for prompts, whose turns can run for many minutes.
+When TIMEOUT is nil, \"initialize\" and \"session/new\" use
+`acp-handshake-timeout' and other requests wait forever."
   (unless client
     (error ":client is required"))
   (unless request
     (error ":request is required"))
   (unless (acp--client-started-p client)
     (acp--start-client :client client))
-  (funcall (map-elt client :request-sender)
-           :client client
-           :request request
-           :buffer buffer
-           :on-success on-success
-           :on-failure on-failure
-           :sync sync))
+  ;; Pass :timeout only when set, so custom request senders written
+  ;; before it existed keep working.
+  (apply (map-elt client :request-sender)
+         :client client
+         :request request
+         :buffer buffer
+         :on-success on-success
+         :on-failure on-failure
+         :sync sync
+         (when timeout (list :timeout timeout))))
 
 (cl-defun acp-send-notification (&key client notification sync)
   "Send NOTIFICATION from CLIENT.
@@ -491,13 +536,15 @@ When non-nil SYNC, send notification synchronously."
            :notification notification
            :sync sync))
 
-(cl-defun acp--request-sender (&key client request buffer on-success on-failure sync)
+(cl-defun acp--request-sender (&key client request buffer on-success on-failure sync timeout)
   "Send REQUEST from CLIENT.
 
 ON-SUCCESS is of the form (lambda (response)).
 ON-FAILURE is of the form (lambda (error)).
 BUFFER: When non-nil, override CLIENT `:buffer-context' (see `acp-make-client').
-SYNC: When non-nil, send request synchronously."
+SYNC: When non-nil, send request synchronously.
+TIMEOUT: When non-nil, seconds to wait for an answer before failing.
+When nil, handshake methods use `acp-handshake-timeout'."
   (unless client
     (error ":client is required"))
   (unless request
@@ -541,6 +588,11 @@ SYNC: When non-nil, send request synchronously."
       (acp--log client "OUTGOING TEXT" "%s" json)
       (acp--log-traffic client 'outgoing 'request (acp--make-message :object request :json json))
       (process-send-string proc json))
+    (when-let* ((timeout (or timeout
+                             (and (member method acp--handshake-methods)
+                                  acp-handshake-timeout))))
+      (run-at-time timeout nil #'acp--time-out-request
+                   :client client :id request-id :method method :timeout timeout))
     (when sync
       (while (not done)
         (accept-process-output proc 0.01))

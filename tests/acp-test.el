@@ -605,6 +605,95 @@ budget from spinning on a queue it never advances."
           (should (equal batch-sizes '(5))))
       (acp-shutdown :client client))))
 
+;;; Request timeouts
+
+(defun acp-test--wait-until (predicate seconds)
+  "Process events until PREDICATE returns non-nil or SECONDS pass."
+  (let ((deadline (+ (float-time) seconds)))
+    (while (and (not (funcall predicate)) (< (float-time) deadline))
+      (accept-process-output nil 0.05))))
+
+(defmacro acp-test--with-client (spec &rest body)
+  "Bind (VAR COMMAND-PARAMS) in SPEC to a client running sh, run BODY, clean up."
+  (declare (indent 1))
+  `(let ((,(car spec) (acp-make-client :command "sh" :command-params ,(cadr spec))))
+     (unwind-protect
+         (progn ,@body)
+       (when-let* ((process (map-elt ,(car spec) :process))
+                   ((process-live-p process)))
+         (delete-process process)))))
+
+(ert-deftest acp-test-request-times-out-when-agent-never-answers ()
+  "A request with :timeout fails once the time passes without an answer."
+  (acp-test--with-client (client '("-c" "IFS= read -r _; sleep 30"))
+    (let (failure)
+      (acp-send-request
+       :client client
+       :request '((:method . "initialize"))
+       :timeout 0.3
+       :on-success (lambda (_) (error "Unexpected success"))
+       :on-failure (lambda (err) (setq failure err)))
+      (acp-test--wait-until (lambda () failure) 5)
+      (should (equal (map-elt failure 'code) -32603))
+      (should (equal (map-elt failure 'message)
+                     "Agent did not answer \"initialize\" within 0.3 seconds"))
+      (should-not (map-elt client :pending-requests)))))
+
+(ert-deftest acp-test-sync-request-times-out-when-agent-never-answers ()
+  "A synchronous request with :timeout errors instead of waiting forever."
+  (acp-test--with-client (client '("-c" "IFS= read -r _; sleep 30"))
+    (let ((err (should-error
+                (acp-send-request
+                 :client client
+                 :request '((:method . "initialize"))
+                 :timeout 0.3
+                 :sync t))))
+      (should (string-match-p "did not answer \"initialize\" within 0.3 seconds"
+                              (error-message-string err))))))
+
+(ert-deftest acp-test-answered-request-does-not-time-out ()
+  "An answer that arrives before the timeout cancels the failure."
+  (acp-test--with-client
+      (client '("-c" "IFS= read -r _; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; sleep 30"))
+    (let (success failure)
+      (acp-send-request
+       :client client
+       :request '((:method . "initialize"))
+       :timeout 0.3
+       :on-success (lambda (result) (setq success (list result)))
+       :on-failure (lambda (err) (setq failure err)))
+      (acp-test--wait-until (lambda () success) 5)
+      (should success)
+      ;; Let the timer fire; it must find nothing pending.
+      (acp-test--wait-until (lambda () failure) 0.8)
+      (should-not failure))))
+
+(ert-deftest acp-test-handshake-uses-default-timeout ()
+  "A handshake request without :timeout uses `acp-handshake-timeout'."
+  (acp-test--with-client (client '("-c" "IFS= read -r _; sleep 30"))
+    (let ((acp-handshake-timeout 0.3)
+          failure)
+      (acp-send-request
+       :client client
+       :request '((:method . "session/new"))
+       :on-failure (lambda (err) (setq failure err)))
+      (acp-test--wait-until (lambda () failure) 5)
+      (should (equal (map-elt failure 'message)
+                     "Agent did not answer \"session/new\" within 0.3 seconds")))))
+
+(ert-deftest acp-test-prompt-has-no-default-timeout ()
+  "Requests other than handshakes wait forever without an explicit :timeout."
+  (acp-test--with-client (client '("-c" "IFS= read -r _; sleep 30"))
+    (let ((acp-handshake-timeout 0.3)
+          failure)
+      (acp-send-request
+       :client client
+       :request '((:method . "session/prompt"))
+       :on-failure (lambda (err) (setq failure err)))
+      (acp-test--wait-until (lambda () failure) 0.8)
+      (should-not failure)
+      (should (map-elt client :pending-requests)))))
+
 (provide 'acp-test)
 
 ;;; acp-test.el ends here
