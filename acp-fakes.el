@@ -68,7 +68,7 @@ Each message is of the form:
                  :command "cat"
                  :command-params nil
                  :environment-variables nil
-                 :request-sender (cl-function (lambda (&key client request buffer on-success on-failure _sync)
+                 :request-sender (cl-function (lambda (&key client request buffer on-success on-failure _sync &allow-other-keys)
                                                 (acp-fakes--request-sender
                                                  :client client
                                                  :request request
